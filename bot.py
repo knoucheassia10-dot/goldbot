@@ -6,6 +6,14 @@ import requests
 # ساعات التداول بتوقيت UTC: None = 24 ساعة، أو مثلاً (7, 17) للندن ونيويورك فقط
 TRADE_HOURS = None
 
+# كم شمعة نرجع نفحصها (3 = آخر 45 دقيقة) حتى ما تضيع إشارة إذا GitHub تأخر
+LOOKBACK = 3
+# إذا الإشارة أقدم من هذي الدقائق نكتب بالرسالة إنها متأخرة
+LATE_AFTER = 10
+# ملف يحفظ وقت آخر إشارة انرسلت حتى ما تنرسل مرتين
+USE_STATE = True
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_signal.txt")
+
 API_KEY = os.environ["TWELVE_KEY"]
 TG_TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT"]
@@ -117,32 +125,23 @@ def send_chart(c, levels=()):
     ).raise_for_status()
 
 
-def main():
-    # يشتغل يدوياً: رسالة تجربة حتى تتأكد من الإشعارات
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        send("✅ البوت شغال والإشعارات توصل")
-
-    c = candles()
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        send_chart(c)  # صورة تجربة
+def signal(c):
+    """يفحص آخر شمعة بالقائمة c ويرجع الإشارة أو None."""
     end, _, _, price = c[-1]
-    if datetime.now(timezone.utc) - end >= timedelta(minutes=15):
-        return  # السوق مسدود أو الشمعة قديمة
-
-    closes = [x[3] for x in c]
-    trend = ema(closes, 50)
     # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
     if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
-        return
+        return None
     # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
     if c[-1][1] - c[-1][2] > 3 * atr(c[:-1]):
-        return
+        return None
 
     # فلتر 4: لا إشارة إذا السوق عرضي
     strength = adx(c)
     if strength < 25:
-        return
+        return None
 
+    closes = [x[3] for x in c]
+    trend = ema(closes, 50)
     big_trend = ema(closes, 200)  # فلتر 3: الاتجاه الأكبر
     now_rsi, prev_rsi = rsi(closes), rsi(closes[:-1])
 
@@ -152,20 +151,77 @@ def main():
     elif price > trend > big_trend and prev_rsi <= 50 < now_rsi:
         side, sign = "شراء BUY", 1
     else:
-        return
+        return None
 
     a = atr(c)
-    send(f"📢 XAU/USD {side}\n"
-         f"الدخول: {price:.2f}\n"
-         f"SL: {price - sign * 1.5 * a:.2f}\n"
-         f"TP: {price + sign * 3 * a:.2f}\n"
-         f"ADX: {strength:.0f}\n"
-         f"⚠️ التداول فيه مخاطرة، التزم بإدارة رأس المال")
+    return {"end": end, "side": side, "sign": sign, "price": price,
+            "strength": strength,
+            "sl": price - sign * 1.5 * a, "tp": price + sign * 3 * a}
 
-    if __name__ == "__main__":  # حتى الاختبار ما يدز صور
-        send_chart(c, (("ENTRY", price, "black"),
-                       ("SL", price - sign * 1.5 * a, "red"),
-                       ("TP", price + sign * 3 * a, "green")))
+
+def load_last():
+    try:
+        with open(STATE_FILE) as f:
+            return datetime.fromisoformat(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def save_last(end):
+    with open(STATE_FILE, "w") as f:
+        f.write(end.isoformat())
+
+
+def main():
+    # يشتغل يدوياً: رسالة تجربة حتى تتأكد من الإشعارات
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        send("✅ البوت شغال والإشعارات توصل")
+
+    c = candles()
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        send_chart(c)  # صورة تجربة
+
+    now = datetime.now(timezone.utc)
+    last = load_last() if USE_STATE else None
+    current = c[-1][3]
+
+    # نفحص آخر LOOKBACK شموع (من الأقدم للأحدث) حتى ما تضيع إشارة إذا تأخر التشغيل
+    for k in range(LOOKBACK - 1, -1, -1):
+        sub = c[:len(c) - k]
+        end = sub[-1][0]
+        if now - end >= timedelta(minutes=15 * LOOKBACK):
+            continue  # السوق مسدود أو الشمعة قديمة
+        if last and end <= last:
+            continue  # انرسلت سابقاً
+        sig = signal(sub)
+        if not sig:
+            continue
+
+        late = int((now - end).total_seconds() // 60)
+        text = (f"📢 XAU/USD {sig['side']}\n"
+                f"الدخول: {sig['price']:.2f}\n"
+                f"SL: {sig['sl']:.2f}\n"
+                f"TP: {sig['tp']:.2f}\n"
+                f"ADX: {sig['strength']:.0f}\n")
+        if late >= LATE_AFTER:
+            # إذا السعر وصل SL أو TP أثناء التأخير ما نرسل
+            hit = (current <= sig["sl"] or current >= sig["tp"]) if sig["sign"] == 1 \
+                else (current >= sig["sl"] or current <= sig["tp"])
+            if hit:
+                if USE_STATE:
+                    save_last(end)
+                continue
+            text += f"⏱ إشارة متأخرة {late} دقيقة، السعر الحالي: {current:.2f}\n"
+        text += "⚠️ التداول فيه مخاطرة، التزم بإدارة رأس المال"
+
+        send(text)
+        if USE_STATE:
+            save_last(end)
+
+        if __name__ == "__main__":  # حتى الاختبار ما يدز صور
+            send_chart(c, (("ENTRY", sig["price"], "black"),
+                           ("SL", sig["sl"], "red"),
+                           ("TP", sig["tp"], "green")))
 
 
 if __name__ == "__main__":

@@ -82,12 +82,46 @@ def adx(c, n=14):
     return a
 
 
+def send_chart(c, levels=()):
+    import io
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    closes = [x[3] for x in c]
+    idx = range(len(c) - 90, len(c))
+    fig, ax = plt.subplots(figsize=(7, 8))
+    for k, i in enumerate(idx):
+        o, cl = closes[i - 1], closes[i]
+        col = "green" if cl >= o else "red"
+        ax.vlines(k, c[i][2], c[i][1], color=col, lw=0.8)
+        ax.vlines(k, min(o, cl), max(o, cl), color=col, lw=4)
+    for n, col in ((50, "orange"), (200, "blue")):
+        ax.plot([ema(closes[:i + 1], n) for i in idx], color=col, label=f"EMA {n}")
+    for name, value, col in levels:
+        ax.axhline(value, color=col, ls="--", lw=1)
+        ax.text(0, value, f"{name} {value:.2f}", color=col, va="bottom")
+    ax.set_title(f"XAUUSD M15   RSI {rsi(closes):.0f}   ADX {adx(c):.0f}")
+    ax.legend()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150)
+    plt.close(fig)
+    requests.post(
+        f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
+        data={"chat_id": CHAT_ID},
+        files={"photo": ("chart.png", buf.getvalue())},
+        timeout=60,
+    ).raise_for_status()
+
+
 def main():
     # يشتغل يدوياً: رسالة تجربة حتى تتأكد من الإشعارات
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
         send("✅ البوت شغال والإشعارات توصل")
 
     c = candles()
+    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+        send_chart(c)  # صورة تجربة
     end, _, _, price = c[-1]
     if datetime.now(timezone.utc) - end >= timedelta(minutes=15):
         return  # السوق مسدود أو الشمعة قديمة
@@ -124,6 +158,11 @@ def main():
          f"TP: {price + sign * 3 * a:.2f}\n"
          f"ADX: {strength:.0f}\n"
          f"للديمو فقط، مو ضمان ربح")
+
+    if __name__ == "__main__":  # حتى الاختبار ما يدز صور
+        send_chart(c, (("ENTRY", price, "black"),
+                       ("SL", price - sign * 1.5 * a, "red"),
+                       ("TP", price + sign * 3 * a, "green")))
 
 
 if __name__ == "__main__":

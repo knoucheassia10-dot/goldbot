@@ -160,7 +160,7 @@ def main():
          f"SL: {price - sign * 1.5 * a:.2f}\n"
          f"TP: {price + sign * 3 * a:.2f}\n"
          f"ADX: {strength:.0f}\n"
-         f"للديمو فقط، مو ضمان ربح")
+         f"⚠️ التداول فيه مخاطرة، التزم بإدارة رأس المال")
 
     if __name__ == "__main__":  # حتى الاختبار ما يدز صور
         send_chart(c, (("ENTRY", price, "black"),

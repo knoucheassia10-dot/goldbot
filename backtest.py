@@ -4,7 +4,7 @@ from datetime import timedelta
 
 import requests
 
-os.environ.pop("GITHUB_EVENT_NAME", None)  # بدون رسالة التجربة
+os.environ.pop("TEST_RUN", None)  # بدون رسالة التجربة
 import bot
 
 bot.LOOKBACK = 1      # الباكتست يفحص كل شمعة بوقتها

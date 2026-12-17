@@ -3,6 +3,9 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 
+# ساعات التداول بتوقيت UTC: None = 24 ساعة، أو مثلاً (7, 17) للندن ونيويورك فقط
+TRADE_HOURS = None
+
 API_KEY = os.environ["TWELVE_KEY"]
 TG_TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT"]
@@ -128,8 +131,8 @@ def main():
 
     closes = [x[3] for x in c]
     trend = ema(closes, 50)
-    # فلتر 1: ساعات لندن ونيويورك فقط (توقيت UTC)
-    if not 7 <= end.hour < 17:
+    # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
+    if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
         return
     # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
     if c[-1][1] - c[-1][2] > 3 * atr(c[:-1]):

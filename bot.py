@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -15,6 +16,15 @@ USE_STATE = True
 # يرسل مع كل شمعة تتسكر سبب عدم وجود صفقة (بدون صوت إشعار). خليه False لإيقافه
 REPORT_NO_TRADE = True
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_signal.txt")
+# سجل الصفقات (متابعة الهدف والوقف + الملخصات)
+TRADES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trades.json")
+# صفقة وحدة مفتوحة بنفس الوقت (مثل الباكتست): ما ترسل إشارة جديدة قبل ما تنتهي الحالية
+ONE_AT_A_TIME = True
+# السبريد بالدولار، يُخصم من نتيجة كل صفقة. عدله حسب وسيطك
+SPREAD = 0.30
+# ملخص اليوم يطلع بعد هذي الساعة بتوقيت العراق
+SUMMARY_HOUR = 23
+IQ = timezone(timedelta(hours=3))
 
 API_KEY = os.environ["TWELVE_KEY"]
 TG_TOKEN = os.environ["TG_TOKEN"]
@@ -181,19 +191,117 @@ def save_last(end):
         f.write(end.isoformat())
 
 
+def load_book():
+    try:
+        with open(TRADES_FILE, encoding="utf-8") as f:
+            book = json.load(f)
+    except (OSError, ValueError):
+        book = {}
+    book.setdefault("trades", [])
+    return book
+
+
+def save_book(book):
+    with open(TRADES_FILE, "w", encoding="utf-8") as f:
+        json.dump(book, f, ensure_ascii=False, indent=1)
+
+
+def track_trades(book, c):
+    """يتابع الصفقات المفتوحة: إذا الشموع الجديدة لمست الهدف أو الوقف يرسل النتيجة."""
+    for t in book["trades"]:
+        if t["status"] != "open":
+            continue
+        opened = datetime.fromisoformat(t["opened"])
+        sign = t["sign"]
+        for end, high, low, _ in c:
+            if end <= opened:
+                continue
+            hit_sl = low <= t["sl"] if sign == 1 else high >= t["sl"]
+            hit_tp = high >= t["tp"] if sign == 1 else low <= t["tp"]
+            if not (hit_sl or hit_tp):
+                continue
+            # إذا الاثنين بنفس الشمعة نحسبها خسارة (مثل الباكتست)
+            exit_price = t["sl"] if hit_sl else t["tp"]
+            t["status"] = "sl" if hit_sl else "tp"
+            t["closed"] = end.isoformat()
+            t["pnl"] = round((exit_price - t["entry"]) * sign - SPREAD, 2)
+            title = "❌ الوقف انضرب" if hit_sl else "✅ الهدف تحقق"
+            word = "الخسارة" if hit_sl else "الربح"
+            send(f"{title}\n"
+                 f"XAU/USD {t['side']} | الدخول {t['entry']:.2f}\n"
+                 f"{word}: {t['pnl']:+.2f}$ (لوت 0.01 بعد السبريد)\n"
+                 f"وقت الإغلاق: {end:%H:%M} UTC")
+            break
+        else:
+            if datetime.now(timezone.utc) - opened > timedelta(days=7):
+                t["status"] = "expired"  # قديمة جداً، ما نتابعها
+
+
+def stats(trades):
+    done = [t for t in trades if t["status"] in ("tp", "sl")]
+    wins = sum(t["status"] == "tp" for t in done)
+    net = sum(t["pnl"] for t in done)
+    return len(done), wins, net
+
+
+def send_summaries(book, now):
+    """ملخص يومي (وأسبوعي يوم الجمعة) بعد الساعة SUMMARY_HOUR بتوقيت العراق."""
+    local = now.astimezone(IQ)
+    if local.hour < SUMMARY_HOUR or local.weekday() > 4:  # الأحد والسبت السوق مسدود
+        return
+    day = local.date().isoformat()
+    if book.get("last_daily") == day:
+        return
+    book["last_daily"] = day
+
+    def closed_in(pred):
+        return [t for t in book["trades"]
+                if t["status"] in ("tp", "sl")
+                and pred(datetime.fromisoformat(t["closed"]).astimezone(IQ))]
+
+    open_n = sum(t["status"] == "open" for t in book["trades"])
+    today = closed_in(lambda d: d.date() == local.date())
+    if today or open_n:
+        n, w, net = stats(today)
+        send(f"📊 ملخص اليوم {day}\n"
+             f"الصفقات المغلقة: {n} | رابحة {w} | خاسرة {n - w}\n"
+             f"الصافي (لوت 0.01): {net:+.2f}$\n"
+             f"صفقات مفتوحة: {open_n}", silent=True)
+
+    if local.weekday() == 4:  # الجمعة
+        iso = local.isocalendar()
+        week_key = f"{iso[0]}-W{iso[1]}"
+        if book.get("last_weekly") != week_key:
+            book["last_weekly"] = week_key
+            week = closed_in(lambda d: d.isocalendar()[:2] == iso[:2])
+            n, w, net = stats(week)
+            tn, tw, tnet = stats(book["trades"])
+            rate = f"{w / n * 100:.0f}%" if n else "-"
+            trate = f"{tw / tn * 100:.0f}%" if tn else "-"
+            send(f"📅 ملخص الأسبوع\n"
+                 f"الصفقات: {n} | رابحة {w} | خاسرة {n - w} | نسبة الربح {rate}\n"
+                 f"الصافي (لوت 0.01): {net:+.2f}$\n"
+                 f"━━━━━━━━\n"
+                 f"الإجمالي منذ البداية: {tn} صفقة | نسبة الربح {trate} | الصافي {tnet:+.2f}$")
+
+
 def main():
-    # يشتغل يدوياً: رسالة تجربة حتى تتأكد من الإشعارات
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    # تشغيل تجريبي (من زر Run workflow): رسالة وصورة حتى تتأكد من الإشعارات
+    if os.environ.get("TEST_RUN") == "true":
         send("✅ البوت شغال والإشعارات توصل")
 
     c = candles()
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+    if os.environ.get("TEST_RUN") == "true":
         send_chart(c)  # صورة تجربة
 
     now = datetime.now(timezone.utc)
     last = load_last() if USE_STATE else None
     current = c[-1][3]
     sent_any = False
+    book = load_book() if USE_STATE else {"trades": []}
+    if USE_STATE:
+        track_trades(book, c)
+        save_book(book)
 
     # نفحص آخر LOOKBACK شموع (من الأقدم للأحدث) حتى ما تضيع إشارة إذا تأخر التشغيل
     for k in range(LOOKBACK - 1, -1, -1):
@@ -205,6 +313,9 @@ def main():
             continue  # انرسلت سابقاً
         sig, _, _ = signal(sub)
         if not sig:
+            continue
+        if USE_STATE and ONE_AT_A_TIME and any(t["status"] == "open" for t in book["trades"]):
+            save_last(end)  # فيه صفقة مفتوحة، نتجاهل الإشارة
             continue
 
         late = int((now - end).total_seconds() // 60)
@@ -228,6 +339,12 @@ def main():
         sent_any = True
         if USE_STATE:
             save_last(end)
+            book["trades"].append({
+                "side": "BUY" if sig["sign"] == 1 else "SELL", "sign": sig["sign"],
+                "entry": round(sig["price"], 2), "sl": round(sig["sl"], 2),
+                "tp": round(sig["tp"], 2), "opened": end.isoformat(),
+                "status": "open", "closed": None, "pnl": None})
+            save_book(book)
 
         if __name__ == "__main__":  # حتى الاختبار ما يدز صور
             send_chart(c, (("ENTRY", sig["price"], "black"),
@@ -239,10 +356,17 @@ def main():
         end = c[-1][0]
         if now - end < timedelta(minutes=15):  # السوق مفتوح والشمعة طازجة
             _, reason, i = signal(c)
+            reason = reason or "ظهرت إشارة بس ما انرسلت (فيه صفقة مفتوحة أو السعر تجاوزها)"
+            open_n = sum(t["status"] == "open" for t in book["trades"])
             send(f"🕒 شمعة {end:%H:%M} UTC: ما كو صفقة\n"
                  f"السبب: {reason}\n"
-                 f"السعر {i['price']:.2f} | RSI {i['rsi']:.0f} | ADX {i['adx']:.0f}",
+                 f"السعر {i['price']:.2f} | RSI {i['rsi']:.0f} | ADX {i['adx']:.0f}"
+                 + (f"\n📌 صفقات مفتوحة: {open_n}" if open_n else ""),
                  silent=True)
+
+    if USE_STATE:
+        send_summaries(book, now)
+        save_book(book)
 
 
 if __name__ == "__main__":

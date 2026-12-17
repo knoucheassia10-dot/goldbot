@@ -9,6 +9,7 @@ import bot
 
 bot.LOOKBACK = 1      # الباكتست يفحص كل شمعة بوقتها
 bot.USE_STATE = False  # بدون ملف حالة
+bot.REPORT_NO_TRADE = False  # بدون تقارير "ما كو صفقة"
 
 SPREAD = 0.30  # دولار، عدله حسب وسيطك
 

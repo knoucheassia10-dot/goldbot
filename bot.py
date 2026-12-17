@@ -12,6 +12,8 @@ LOOKBACK = 3
 LATE_AFTER = 10
 # ملف يحفظ وقت آخر إشارة انرسلت حتى ما تنرسل مرتين
 USE_STATE = True
+# يرسل مع كل شمعة تتسكر سبب عدم وجود صفقة (بدون صوت إشعار). خليه False لإيقافه
+REPORT_NO_TRADE = True
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_signal.txt")
 
 API_KEY = os.environ["TWELVE_KEY"]
@@ -19,10 +21,10 @@ TG_TOKEN = os.environ["TG_TOKEN"]
 CHAT_ID = os.environ["TG_CHAT"]
 
 
-def send(text):
+def send(text, silent=False):
     r = requests.post(
         f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-        data={"chat_id": CHAT_ID, "text": text},
+        data={"chat_id": CHAT_ID, "text": text, "disable_notification": silent},
         timeout=30,
     )
     r.raise_for_status()
@@ -126,37 +128,44 @@ def send_chart(c, levels=()):
 
 
 def signal(c):
-    """يفحص آخر شمعة بالقائمة c ويرجع الإشارة أو None."""
+    """يفحص آخر شمعة بالقائمة c. يرجع (الإشارة أو None، السبب، المعلومات)."""
     end, _, _, price = c[-1]
-    # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
-    if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
-        return None
-    # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
-    if c[-1][1] - c[-1][2] > 3 * atr(c[:-1]):
-        return None
-
-    # فلتر 4: لا إشارة إذا السوق عرضي
-    strength = adx(c)
-    if strength < 25:
-        return None
-
     closes = [x[3] for x in c]
     trend = ema(closes, 50)
     big_trend = ema(closes, 200)  # فلتر 3: الاتجاه الأكبر
     now_rsi, prev_rsi = rsi(closes), rsi(closes[:-1])
+    strength = adx(c)
+    info = {"end": end, "price": price, "adx": strength, "rsi": now_rsi,
+            "ema50": trend, "ema200": big_trend}
+
+    # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
+    if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
+        return None, "خارج ساعات التداول المسموحة", info
+    # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
+    if c[-1][1] - c[-1][2] > 3 * atr(c[:-1]):
+        return None, "شمعة عنيفة (غالباً خبر)، تجاهلناها", info
+    # فلتر 4: لا إشارة إذا السوق عرضي
+    if strength < 25:
+        return None, f"السوق عرضي (ADX {strength:.0f} أقل من 25)", info
 
     # بيع: اتجاه نازل وانتهى الارتداد. شراء: العكس
-    if price < trend < big_trend and prev_rsi >= 50 > now_rsi:
-        side, sign = "بيع SELL", -1
-    elif price > trend > big_trend and prev_rsi <= 50 < now_rsi:
-        side, sign = "شراء BUY", 1
+    if price < trend < big_trend:
+        if prev_rsi >= 50 > now_rsi:
+            side, sign = "بيع SELL", -1
+        else:
+            return None, f"الاتجاه نازل بس RSI ما قطع 50 لتحت (RSI {now_rsi:.0f})", info
+    elif price > trend > big_trend:
+        if prev_rsi <= 50 < now_rsi:
+            side, sign = "شراء BUY", 1
+        else:
+            return None, f"الاتجاه طالع بس RSI ما قطع 50 لفوق (RSI {now_rsi:.0f})", info
     else:
-        return None
+        return None, "الاتجاه مو واضح (السعر والمتوسطات EMA 50 و200 متداخلة)", info
 
     a = atr(c)
     return {"end": end, "side": side, "sign": sign, "price": price,
             "strength": strength,
-            "sl": price - sign * 1.5 * a, "tp": price + sign * 3 * a}
+            "sl": price - sign * 1.5 * a, "tp": price + sign * 3 * a}, "", info
 
 
 def load_last():
@@ -184,6 +193,7 @@ def main():
     now = datetime.now(timezone.utc)
     last = load_last() if USE_STATE else None
     current = c[-1][3]
+    sent_any = False
 
     # نفحص آخر LOOKBACK شموع (من الأقدم للأحدث) حتى ما تضيع إشارة إذا تأخر التشغيل
     for k in range(LOOKBACK - 1, -1, -1):
@@ -193,7 +203,7 @@ def main():
             continue  # السوق مسدود أو الشمعة قديمة
         if last and end <= last:
             continue  # انرسلت سابقاً
-        sig = signal(sub)
+        sig, _, _ = signal(sub)
         if not sig:
             continue
 
@@ -215,6 +225,7 @@ def main():
         text += "⚠️ التداول فيه مخاطرة، التزم بإدارة رأس المال"
 
         send(text)
+        sent_any = True
         if USE_STATE:
             save_last(end)
 
@@ -222,6 +233,16 @@ def main():
             send_chart(c, (("ENTRY", sig["price"], "black"),
                            ("SL", sig["sl"], "red"),
                            ("TP", sig["tp"], "green")))
+
+    # ما صارت صفقة: نخبرك ليش (إشعار صامت) عن آخر شمعة تسكرت
+    if REPORT_NO_TRADE and not sent_any:
+        end = c[-1][0]
+        if now - end < timedelta(minutes=15):  # السوق مفتوح والشمعة طازجة
+            _, reason, i = signal(c)
+            send(f"🕒 شمعة {end:%H:%M} UTC: ما كو صفقة\n"
+                 f"السبب: {reason}\n"
+                 f"السعر {i['price']:.2f} | RSI {i['rsi']:.0f} | ADX {i['adx']:.0f}",
+                 silent=True)
 
 
 if __name__ == "__main__":

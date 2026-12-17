@@ -7,6 +7,9 @@ import requests
 os.environ.pop("GITHUB_EVENT_NAME", None)  # بدون رسالة التجربة
 import bot
 
+bot.LOOKBACK = 1      # الباكتست يفحص كل شمعة بوقتها
+bot.USE_STATE = False  # بدون ملف حالة
+
 SPREAD = 0.30  # دولار، عدله حسب وسيطك
 
 report = bot.send

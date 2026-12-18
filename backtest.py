@@ -55,17 +55,16 @@ def fetch(interval, months, limit=5000):
 
 DEFAULTS = {k: getattr(bot, k) for k in (
     "FIRST_RETEST_ONLY", "MIN_FVG_ATR", "MIN_ADX", "SL_BUFFER_ATR",
-    "RR_TARGET", "TRADE_HOURS")}
+    "RR_TARGET", "TRADE_HOURS", "SCORE_MODE", "MIN_SCORE", "SCORE_REQUIRE_TREND")}
 
 # عدد قليل من النسخ عمداً: كل نسخة زيادة تزيد خطر "الحظ بالصدفة"
 VARIANTS = [
-    ("A الحالية", {}),
-    ("B أول رجعة", {"FIRST_RETEST_ONLY": True}),
-    ("C +فجوة≥0.3ATR", {"FIRST_RETEST_ONLY": True, "MIN_FVG_ATR": 0.3}),
-    ("D C+هدف3R", {"FIRST_RETEST_ONLY": True, "MIN_FVG_ATR": 0.3, "RR_TARGET": 3.0}),
-    ("E C+لندن/نيويورك", {"FIRST_RETEST_ONLY": True, "MIN_FVG_ATR": 0.3, "TRADE_HOURS": (7, 17)}),
-    ("F C+ADX≥20", {"FIRST_RETEST_ONLY": True, "MIN_FVG_ATR": 0.3, "MIN_ADX": 20}),
-    ("G أول رجعة+هدف1.5R", {"FIRST_RETEST_ONLY": True, "RR_TARGET": 1.5}),
+    ("A كل الشروط (الحالية)", {}),
+    ("S100 تقييم 100", {"SCORE_MODE": True, "MIN_SCORE": 100}),
+    ("S80 تقييم 80", {"SCORE_MODE": True, "MIN_SCORE": 80}),
+    ("S60 تقييم 60", {"SCORE_MODE": True, "MIN_SCORE": 60}),
+    ("S80T تقييم 80+اتجاه إلزامي", {"SCORE_MODE": True, "MIN_SCORE": 80,
+                                    "SCORE_REQUIRE_TREND": True}),
 ]
 
 

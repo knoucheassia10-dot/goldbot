@@ -9,7 +9,6 @@ import requests
 TRADE_HOURS = None
 # --- إعدادات الاستراتيجية (compare.py يختبر تغييرها قبل ما نعتمد أي تعديل) ---
 # GOLD AI V2: ICT Fair Value Gap
-RISK_PCT = 0.25
 SL_ATR = 1.5
 RR_TARGET = 2.0
 FVG_LOOKBACK = 80
@@ -34,7 +33,7 @@ TRADES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trades.j
 # صفقة وحدة مفتوحة بنفس الوقت (مثل الباكتست): ما ترسل إشارة جديدة قبل ما تنتهي الحالية
 ONE_AT_A_TIME = True
 # صورة الشارت تنرسل مع تقرير "ما كو صفقة" بس لما نكون قريبين من إشارة
-# (اتجاه واضح وADX فوق 25 بس RSI ما قطع 50)، وبحد أدنى هذي الدقائق بين صورة وصورة
+# (السعر داخل FVG واتجاه H1 يوافقه بس التأكيد ما اكتمل)، وبحد أدنى هذي الدقائق بين صورة وصورة
 NEAR_CHART_EVERY = 60
 # --- تكاليف التنفيذ (تُخصم من نتيجة كل صفقة بالباكتست وبمتابعة الصفقات) ---
 # السبريد بالدولار. عدله حسب وسيطك بعد ما تقيسه
@@ -181,8 +180,8 @@ def send_chart(c, levels=()):
     ticks = list(range(0, 90, 15))
     ax.set_xticks(ticks)
     ax.set_xticklabels([c[idx[k]][0].strftime("%d/%m\n%H:%M") for k in ticks], fontsize=8)
-    ax.set_xlabel("UTC (إغلاق الشمعة)")
-    ax.set_title(f"XAUUSD M15   RSI {rsi(closes):.0f}   ADX {adx(c):.0f}   (بيانات Twelve Data)")
+    ax.set_xlabel("UTC (candle close)")
+    ax.set_title(f"XAUUSD M15   RSI {rsi(closes):.0f}   ADX {adx(c):.0f}   (Twelve Data)")
     ax.legend()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150)
@@ -201,7 +200,7 @@ def indicators(c):
         raise ValueError("نحتاج 220 شمعة M15 على الأقل")
     end, high, low, price, open_price = c[-1]
     highs, lows = [x[1] for x in c], [x[2] for x in c]
-    h1_closes = [x[3] for x in H1_DATA if x[0] <= end]
+    h1_closes = [x[3] for x in H1_DATA if x[0] <= end][-500:]
     if len(h1_closes) < H1_EMA_SLOW:
         trend, e50, e200 = "unknown", float("nan"), float("nan")
     else:
@@ -226,8 +225,10 @@ def indicators(c):
             if low <= zh and high >= zl:
                 zone = (zl, zh, "bear", j)
 
+    closes = [x[3] for x in c]
     return {"end": end, "price": price, "open": open_price,
             "high": high, "low": low, "atr": atr(c),
+            "rsi": rsi(closes), "adx": adx(c),
             "h1_trend": trend, "h1_ema50": e50, "h1_ema200": e200,
             "bull_sweep": bull_sweep, "bear_sweep": bear_sweep,
             "zone": zone, "range": high-low}
@@ -236,7 +237,8 @@ def indicators(c):
 def decide(ind):
     end, price = ind["end"], ind["price"]
     info = {"end": end, "price": price, "h1_trend": ind["h1_trend"],
-            "fvg": ind["zone"]}
+            "fvg": ind["zone"], "rsi": ind["rsi"], "adx": ind["adx"],
+            "near": False}
     if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
         return None, "خارج ساعات التداول", info
     if end.hour in BLOCK_HOURS:
@@ -248,6 +250,8 @@ def decide(ind):
         return None, "لا يوجد FVG حديث تمّت إعادة اختباره", info
     zl, zh, direction, formed = z
     mid = (zl + zh) / 2
+    # قريب من إشارة: السعر داخل FVG واتجاه H1 يوافقه (ناقص التأكيد فقط)
+    info["near"] = ind["h1_trend"] == direction
     if direction == "bull":
         if ind["h1_trend"] != "bull":
             return None, "FVG شراء لكن اتجاه H1 غير صاعد", info
@@ -267,7 +271,7 @@ def decide(ind):
         return None, "مسافة الوقف غير صالحة", info
     tp = price + sign * RR_TARGET * distance
     return {"end": end, "side": side, "sign": sign, "price": price,
-            "sl": sl, "tp": tp, "strength": 0,
+            "sl": sl, "tp": tp, "strength": ind["adx"],
             "fvg_low": zl, "fvg_high": zh}, "", info
 
 

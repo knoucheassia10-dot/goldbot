@@ -17,6 +17,11 @@ H1_EMA_FAST = 50
 H1_EMA_SLOW = 200
 VIOLENT_ATR = 3.0       # شمعة مداها أكبر من هذا × ATR تعتبر عنيفة وتتجاهل
 BLOCK_HOURS = ()        # ساعات (UTC) نمنع فيها الإشارات، مثلاً (21, 22, 23)
+# --- مميزات جديدة (تنختبر بـ backtest_pro.py قبل ما نعتمدها) ---
+FIRST_RETEST_ONLY = False  # الفجوة تنحسب فقط إذا ما انلمست قبل (أول رجعة)
+MIN_FVG_ATR = 0.0          # أقل حجم للفجوة × ATR (يتجاهل الفجوات الصغيرة)
+MIN_ADX = 0                # أقل ADX (0 = بدون فلتر)
+SL_BUFFER_ATR = 0.15       # زيادة الوقف خلف الفجوة × ATR
 BIG_TREND_FILTER = False  # يشترط السعر يكون مع EMA 800 (تقريباً EMA 200 على H1)
 
 # كم شمعة نرجع نفحصها (3 = آخر 45 دقيقة) حتى ما تضيع إشارة إذا GitHub تأخر
@@ -215,14 +220,24 @@ def indicators(c):
     # المنطقة لا تُنشأ إلا من شمعة ثالثة مغلقة، ولا نسمح بلمسها في شمعة تكوينها.
     zone = None
     first = max(2, len(c) - FVG_LOOKBACK)
+    a14 = atr(c)
+
+    def usable(zl, zh, j):
+        if zh - zl < MIN_FVG_ATR * a14:
+            return False
+        if FIRST_RETEST_ONLY:  # انلمست بين التكوين واليوم؟
+            return not any(lows[k] <= zh and highs[k] >= zl
+                           for k in range(j + 1, len(c) - 1))
+        return True
+
     for j in range(first, len(c)-1):
         if lows[j] > highs[j-2]:  # Bullish FVG
             zl, zh = highs[j-2], lows[j]
-            if low <= zh and high >= zl:
+            if low <= zh and high >= zl and usable(zl, zh, j):
                 zone = (zl, zh, "bull", j)
         if highs[j] < lows[j-2]:  # Bearish FVG
             zl, zh = highs[j], lows[j-2]
-            if low <= zh and high >= zl:
+            if low <= zh and high >= zl and usable(zl, zh, j):
                 zone = (zl, zh, "bear", j)
 
     closes = [x[3] for x in c]
@@ -245,6 +260,8 @@ def decide(ind):
         return None, "ساعة محجوبة بسبب السبريد", info
     if ind["range"] > VIOLENT_ATR * ind["atr"]:
         return None, "شمعة عنيفة؛ تم تجاهلها", info
+    if ind["adx"] < MIN_ADX:
+        return None, "ADX ضعيف (السوق عرضي)", info
     z = ind["zone"]
     if not z:
         return None, "لا يوجد FVG حديث تمّت إعادة اختباره", info
@@ -258,14 +275,14 @@ def decide(ind):
         if not (price > ind["open"] and price > mid and ind["bull_sweep"]):
             return None, "لم يكتمل تأكيد الشراء أو سحب السيولة", info
         sign, side = 1, "شراء BUY"
-        sl = min(zl, ind["low"]) - 0.15 * ind["atr"]
+        sl = min(zl, ind["low"]) - SL_BUFFER_ATR * ind["atr"]
     else:
         if ind["h1_trend"] != "bear":
             return None, "FVG بيع لكن اتجاه H1 غير هابط", info
         if not (price < ind["open"] and price < mid and ind["bear_sweep"]):
             return None, "لم يكتمل تأكيد البيع أو سحب السيولة", info
         sign, side = -1, "بيع SELL"
-        sl = max(zh, ind["high"]) + 0.15 * ind["atr"]
+        sl = max(zh, ind["high"]) + SL_BUFFER_ATR * ind["atr"]
     distance = abs(price-sl)
     if distance <= 0:
         return None, "مسافة الوقف غير صالحة", info

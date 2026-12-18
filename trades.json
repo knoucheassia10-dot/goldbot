@@ -1,5 +1,17 @@
 {
- "trades": [],
+ "trades": [
+  {
+   "side": "SELL",
+   "sign": -1,
+   "entry": 3656.27,
+   "sl": 3666.35,
+   "tp": 3636.11,
+   "opened": "2026-12-18T13:00:00+00:00",
+   "status": "open",
+   "closed": null,
+   "pnl": null
+  }
+ ],
  "last_daily": "2026-12-17",
  "last_chart": "2026-12-18T12:33:56.616755+00:00"
 }

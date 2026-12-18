@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -23,8 +24,21 @@ ONE_AT_A_TIME = True
 # صورة الشارت تنرسل مع تقرير "ما كو صفقة" بس لما نكون قريبين من إشارة
 # (اتجاه واضح وADX فوق 25 بس RSI ما قطع 50)، وبحد أدنى هذي الدقائق بين صورة وصورة
 NEAR_CHART_EVERY = 60
-# السبريد بالدولار، يُخصم من نتيجة كل صفقة. عدله حسب وسيطك
+# --- تكاليف التنفيذ (تُخصم من نتيجة كل صفقة بالباكتست وبمتابعة الصفقات) ---
+# السبريد بالدولار. عدله حسب وسيطك بعد ما تقيسه
 SPREAD = 0.30
+# سبريد إضافي حسب الساعة (UTC): افتراض لأن السبريد يتسع وقت الرول أوفر، عدله بعد ما تقيس
+SPREAD_HOUR_EXTRA = {21: 0.30, 22: 0.30, 23: 0.30}
+# انزلاق سعري بالدولار على الدخول وعلى الوقف (افتراض، عدله حسب تجربتك)
+SLIPPAGE = 0.10
+# عمولة الوسيط لكل لوت بالدولار (0 إذا حسابك بدون عمولة)
+COMMISSION_PER_LOT = 0.0
+# حجم لوت الاختبار وحجم العقد (غالباً 100 أونصة للذهب، تأكد من وسيطك)
+LOT = 0.01
+CONTRACT_SIZE = 100
+# --- إدارة المخاطر: اللوت المقترح مع كل إشارة ---
+ACCOUNT_BALANCE = 1000  # رصيد حسابك بالدولار، عدله
+RISK_PCT = 0.5          # نسبة المخاطرة من الرصيد لكل صفقة
 # ملخص اليوم يطلع بعد هذي الساعة بتوقيت العراق
 SUMMARY_HOUR = 23
 IQ = timezone(timedelta(hours=3))
@@ -58,7 +72,7 @@ def candles():
         start = datetime.fromisoformat(v["datetime"]).replace(tzinfo=timezone.utc)
         end = start + timedelta(minutes=15)
         if end <= now:  # closed candles only
-            out.append((end, float(v["high"]), float(v["low"]), float(v["close"])))
+            out.append((end, float(v["high"]), float(v["low"]), float(v["close"]), float(v["open"])))
     return out
 
 
@@ -81,7 +95,7 @@ def rsi(closes, n=14):
 
 def atr(c, n=14):
     tr = [max(h - l, abs(h - p[3]), abs(l - p[3]))
-          for p, (_, h, l, _) in zip(c, c[1:])]
+          for p, (_, h, l, *_) in zip(c, c[1:])]
     a = sum(tr[:n]) / n
     for x in tr[n:]:
         a = (a * (n - 1) + x) / n
@@ -127,7 +141,11 @@ def send_chart(c, levels=()):
     for name, value, col in levels:
         ax.axhline(value, color=col, ls="--", lw=1)
         ax.text(0, value, f"{name} {value:.2f}", color=col, va="bottom")
-    ax.set_title(f"XAUUSD M15   RSI {rsi(closes):.0f}   ADX {adx(c):.0f}")
+    ticks = list(range(0, 90, 15))
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([c[idx[k]][0].strftime("%d/%m\n%H:%M") for k in ticks], fontsize=8)
+    ax.set_xlabel("UTC (إغلاق الشمعة)")
+    ax.set_title(f"XAUUSD M15   RSI {rsi(closes):.0f}   ADX {adx(c):.0f}   (بيانات Twelve Data)")
     ax.legend()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=150)
@@ -142,7 +160,7 @@ def send_chart(c, levels=()):
 
 def signal(c):
     """يفحص آخر شمعة بالقائمة c. يرجع (الإشارة أو None، السبب، المعلومات)."""
-    end, _, _, price = c[-1]
+    end, _, _, price, *_ = c[-1]
     closes = [x[3] for x in c]
     trend = ema(closes, 50)
     big_trend = ema(closes, 200)  # فلتر 3: الاتجاه الأكبر
@@ -196,6 +214,23 @@ def save_last(end):
         f.write(end.isoformat())
 
 
+def trade_net(entry, exit_price, sign, hit_sl, hour):
+    """صافي نتيجة الصفقة بالدولار لـ LOT بعد السبريد والانزلاق والعمولة."""
+    cost = SPREAD + SPREAD_HOUR_EXTRA.get(hour, 0) + SLIPPAGE + (SLIPPAGE if hit_sl else 0)
+    return ((exit_price - entry) * sign - cost) * CONTRACT_SIZE * LOT - COMMISSION_PER_LOT * LOT
+
+
+def lot_text(sl_distance):
+    """سطر اللوت المقترح حسب المخاطرة من الرصيد."""
+    risk = ACCOUNT_BALANCE * RISK_PCT / 100
+    lot = math.floor(risk / (sl_distance * CONTRACT_SIZE) * 100) / 100
+    if lot >= 0.01:
+        return f"اللوت المقترح (مخاطرة {RISK_PCT}% من {ACCOUNT_BALANCE:.0f}$): {lot:.2f}"
+    actual = sl_distance * CONTRACT_SIZE * 0.01
+    return (f"اللوت: 0.01 (أقل حد). المخاطرة الفعلية {actual:.1f}$ "
+            f"= {actual / ACCOUNT_BALANCE * 100:.2f}% من رصيدك (المطلوب {RISK_PCT}%)")
+
+
 def load_book():
     try:
         with open(TRADES_FILE, encoding="utf-8") as f:
@@ -218,7 +253,7 @@ def track_trades(book, c):
             continue
         opened = datetime.fromisoformat(t["opened"])
         sign = t["sign"]
-        for end, high, low, _ in c:
+        for end, high, low, *_ in c:
             if end <= opened:
                 continue
             hit_sl = low <= t["sl"] if sign == 1 else high >= t["sl"]
@@ -229,12 +264,12 @@ def track_trades(book, c):
             exit_price = t["sl"] if hit_sl else t["tp"]
             t["status"] = "sl" if hit_sl else "tp"
             t["closed"] = end.isoformat()
-            t["pnl"] = round((exit_price - t["entry"]) * sign - SPREAD, 2)
+            t["pnl"] = round(trade_net(t["entry"], exit_price, sign, hit_sl, opened.hour), 2)
             title = "❌ الوقف انضرب" if hit_sl else "✅ الهدف تحقق"
             word = "الخسارة" if hit_sl else "الربح"
             send(f"{title}\n"
                  f"XAU/USD {t['side']} | الدخول {t['entry']:.2f}\n"
-                 f"{word}: {t['pnl']:+.2f}$ (لوت 0.01 بعد السبريد)\n"
+                 f"{word}: {t['pnl']:+.2f}$ (لوت 0.01 بعد السبريد والانزلاق)\n"
                  f"وقت الإغلاق: {end:%H:%M} UTC")
             break
         else:
@@ -324,11 +359,15 @@ def main():
             continue
 
         late = int((now - end).total_seconds() // 60)
+        d_sl, d_tp = abs(sig["price"] - sig["sl"]), abs(sig["tp"] - sig["price"])
         text = (f"📢 XAU/USD {sig['side']}\n"
                 f"الدخول: {sig['price']:.2f}\n"
                 f"SL: {sig['sl']:.2f}\n"
                 f"TP: {sig['tp']:.2f}\n"
-                f"ADX: {sig['strength']:.0f}\n")
+                f"ADX: {sig['strength']:.0f}\n"
+                f"المسافة: وقف {d_sl:.2f}$ | هدف {d_tp:.2f}$\n"
+                f"{lot_text(d_sl)}\n"
+                f"ℹ️ طبّق المسافات على سعر وسيطك وقت الدخول\n")
         if late >= LATE_AFTER:
             # إذا السعر وصل SL أو TP أثناء التأخير ما نرسل
             hit = (current <= sig["sl"] or current >= sig["tp"]) if sig["sign"] == 1 \

@@ -8,10 +8,14 @@ import requests
 # ساعات التداول بتوقيت UTC: None = 24 ساعة، أو مثلاً (7, 17) للندن ونيويورك فقط
 TRADE_HOURS = None
 # --- إعدادات الاستراتيجية (compare.py يختبر تغييرها قبل ما نعتمد أي تعديل) ---
-ADX_MIN = 25            # أقل قوة اتجاه مقبولة
-RSI_LEVEL = 50          # مستوى RSI اللي لازم ينقطع
-SL_ATR = 1.5            # بُعد الوقف بمضاعفات ATR
-TP_ATR = 3.0            # بُعد الهدف بمضاعفات ATR
+# GOLD AI V2: ICT Fair Value Gap
+RISK_PCT = 0.25
+SL_ATR = 1.5
+RR_TARGET = 2.0
+FVG_LOOKBACK = 80
+SWEEP_LOOKBACK = 10
+H1_EMA_FAST = 50
+H1_EMA_SLOW = 200
 VIOLENT_ATR = 3.0       # شمعة مداها أكبر من هذا × ATR تعتبر عنيفة وتتجاهل
 BLOCK_HOURS = ()        # ساعات (UTC) نمنع فيها الإشارات، مثلاً (21, 22, 23)
 BIG_TREND_FILTER = False  # يشترط السعر يكون مع EMA 800 (تقريباً EMA 200 على H1)
@@ -46,7 +50,7 @@ LOT = 0.01
 CONTRACT_SIZE = 100
 # --- إدارة المخاطر: اللوت المقترح مع كل إشارة ---
 ACCOUNT_BALANCE = 1000  # رصيد حسابك بالدولار، عدله
-RISK_PCT = 0.5          # نسبة المخاطرة من الرصيد لكل صفقة
+RISK_PCT = 0.25         # نسبة المخاطرة من الرصيد لكل صفقة
 # ملخص اليوم يطلع بعد هذي الساعة بتوقيت العراق
 SUMMARY_HOUR = 23
 IQ = timezone(timedelta(hours=3))
@@ -83,6 +87,31 @@ def candles():
             out.append((end, float(v["high"]), float(v["low"]), float(v["close"]), float(v["open"])))
     return out
 
+
+
+def h1_candles():
+    """يجلب شموع H1 المغلقة فقط لفلتر الاتجاه."""
+    js = requests.get(
+        "https://api.twelvedata.com/time_series",
+        params={"symbol": "XAU/USD", "interval": "1h", "outputsize": 500,
+                "timezone": "UTC", "apikey": API_KEY},
+        timeout=30,
+    ).json()
+    if "values" not in js:
+        raise RuntimeError("تعذر جلب H1: " + str(js.get("message", js)))
+    now, out = datetime.now(timezone.utc), []
+    for v in reversed(js["values"]):
+        start = datetime.fromisoformat(v["datetime"]).replace(tzinfo=timezone.utc)
+        end = start + timedelta(hours=1)
+        if end <= now:
+            out.append((end, float(v["high"]), float(v["low"]),
+                        float(v["close"]), float(v["open"])))
+    if len(out) < 220:
+        raise RuntimeError(f"بيانات H1 غير كافية لـ EMA200: {len(out)} شمعة")
+    return out
+
+
+H1_DATA = []
 
 def ema(values, n):
     k, e = 2 / (n + 1), values[0]
@@ -140,7 +169,7 @@ def send_chart(c, levels=()):
     idx = range(len(c) - 90, len(c))
     fig, ax = plt.subplots(figsize=(7, 8))
     for k, i in enumerate(idx):
-        o, cl = closes[i - 1], closes[i]
+        o, cl = c[i][4], closes[i]
         col = "green" if cl >= o else "red"
         ax.vlines(k, c[i][2], c[i][1], color=col, lw=0.8)
         ax.vlines(k, min(o, cl), max(o, cl), color=col, lw=4)
@@ -167,63 +196,82 @@ def send_chart(c, levels=()):
 
 
 def indicators(c):
-    """يحسب مؤشرات آخر شمعة بالقائمة c (الجزء الثقيل، يتحسب مرة وحدة لكل شمعة)."""
-    end, high, low, price, *_ = c[-1]
-    closes = [x[3] for x in c]
-    return {"end": end, "price": price, "range": high - low,
-            "adx": adx(c), "rsi": rsi(closes), "prev_rsi": rsi(closes[:-1]),
-            "ema50": ema(closes, 50), "ema200": ema(closes, 200), "ema_big": ema(closes, 800),
-            "atr": atr(c), "prev_atr": atr(c[:-1])}
+    """FVG ثلاث شموع + إعادة اختبار لاحقة + sweep + اتجاه H1."""
+    if len(c) < 220:
+        raise ValueError("نحتاج 220 شمعة M15 على الأقل")
+    end, high, low, price, open_price = c[-1]
+    highs, lows = [x[1] for x in c], [x[2] for x in c]
+    h1_closes = [x[3] for x in H1_DATA if x[0] <= end]
+    if len(h1_closes) < H1_EMA_SLOW:
+        trend, e50, e200 = "unknown", float("nan"), float("nan")
+    else:
+        e50, e200 = ema(h1_closes, H1_EMA_FAST), ema(h1_closes, H1_EMA_SLOW)
+        trend = "bull" if e50 > e200 else "bear" if e50 < e200 else "flat"
+
+    prev_low = min(lows[-SWEEP_LOOKBACK-1:-1])
+    prev_high = max(highs[-SWEEP_LOOKBACK-1:-1])
+    bull_sweep = low < prev_low and price > prev_low
+    bear_sweep = high > prev_high and price < prev_high
+
+    # المنطقة لا تُنشأ إلا من شمعة ثالثة مغلقة، ولا نسمح بلمسها في شمعة تكوينها.
+    zone = None
+    first = max(2, len(c) - FVG_LOOKBACK)
+    for j in range(first, len(c)-1):
+        if lows[j] > highs[j-2]:  # Bullish FVG
+            zl, zh = highs[j-2], lows[j]
+            if low <= zh and high >= zl:
+                zone = (zl, zh, "bull", j)
+        if highs[j] < lows[j-2]:  # Bearish FVG
+            zl, zh = highs[j], lows[j-2]
+            if low <= zh and high >= zl:
+                zone = (zl, zh, "bear", j)
+
+    return {"end": end, "price": price, "open": open_price,
+            "high": high, "low": low, "atr": atr(c),
+            "h1_trend": trend, "h1_ema50": e50, "h1_ema200": e200,
+            "bull_sweep": bull_sweep, "bear_sweep": bear_sweep,
+            "zone": zone, "range": high-low}
 
 
 def decide(ind):
-    """يقرر الإشارة من المؤشرات. يرجع (الإشارة أو None، السبب، المعلومات)."""
     end, price = ind["end"], ind["price"]
-    strength, now_rsi, prev_rsi = ind["adx"], ind["rsi"], ind["prev_rsi"]
-    trend, big_trend = ind["ema50"], ind["ema200"]
-    info = {"end": end, "price": price, "adx": strength, "rsi": now_rsi,
-            "ema50": trend, "ema200": big_trend}
-
-    # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
+    info = {"end": end, "price": price, "h1_trend": ind["h1_trend"],
+            "fvg": ind["zone"]}
     if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
-        return None, "خارج ساعات التداول المسموحة", info
+        return None, "خارج ساعات التداول", info
     if end.hour in BLOCK_HOURS:
-        return None, "ساعة محجوبة (سبريد واسع)", info
-    # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
-    if ind["range"] > VIOLENT_ATR * ind["prev_atr"]:
-        return None, "شمعة عنيفة (غالباً خبر)، تجاهلناها", info
-    # فلتر 4: لا إشارة إذا السوق عرضي
-    if strength < ADX_MIN:
-        return None, f"السوق عرضي (ADX {strength:.0f} أقل من {ADX_MIN})", info
-
-    # بيع: اتجاه نازل وانتهى الارتداد. شراء: العكس
-    if price < trend < big_trend:
-        if BIG_TREND_FILTER and price > ind["ema_big"]:
-            return None, "الاتجاه نازل بس ضد الاتجاه الأكبر (EMA 800)", info
-        if prev_rsi >= RSI_LEVEL > now_rsi:
-            side, sign = "بيع SELL", -1
-        else:
-            info["near"] = True
-            return None, f"الاتجاه نازل بس RSI ما قطع {RSI_LEVEL} لتحت (RSI {now_rsi:.0f})", info
-    elif price > trend > big_trend:
-        if BIG_TREND_FILTER and price < ind["ema_big"]:
-            return None, "الاتجاه طالع بس ضد الاتجاه الأكبر (EMA 800)", info
-        if prev_rsi <= RSI_LEVEL < now_rsi:
-            side, sign = "شراء BUY", 1
-        else:
-            info["near"] = True
-            return None, f"الاتجاه طالع بس RSI ما قطع {RSI_LEVEL} لفوق (RSI {now_rsi:.0f})", info
+        return None, "ساعة محجوبة بسبب السبريد", info
+    if ind["range"] > VIOLENT_ATR * ind["atr"]:
+        return None, "شمعة عنيفة؛ تم تجاهلها", info
+    z = ind["zone"]
+    if not z:
+        return None, "لا يوجد FVG حديث تمّت إعادة اختباره", info
+    zl, zh, direction, formed = z
+    mid = (zl + zh) / 2
+    if direction == "bull":
+        if ind["h1_trend"] != "bull":
+            return None, "FVG شراء لكن اتجاه H1 غير صاعد", info
+        if not (price > ind["open"] and price > mid and ind["bull_sweep"]):
+            return None, "لم يكتمل تأكيد الشراء أو سحب السيولة", info
+        sign, side = 1, "شراء BUY"
+        sl = min(zl, ind["low"]) - 0.15 * ind["atr"]
     else:
-        return None, "الاتجاه مو واضح (السعر والمتوسطات EMA 50 و200 متداخلة)", info
-
-    a = ind["atr"]
+        if ind["h1_trend"] != "bear":
+            return None, "FVG بيع لكن اتجاه H1 غير هابط", info
+        if not (price < ind["open"] and price < mid and ind["bear_sweep"]):
+            return None, "لم يكتمل تأكيد البيع أو سحب السيولة", info
+        sign, side = -1, "بيع SELL"
+        sl = max(zh, ind["high"]) + 0.15 * ind["atr"]
+    distance = abs(price-sl)
+    if distance <= 0:
+        return None, "مسافة الوقف غير صالحة", info
+    tp = price + sign * RR_TARGET * distance
     return {"end": end, "side": side, "sign": sign, "price": price,
-            "strength": strength,
-            "sl": price - sign * SL_ATR * a, "tp": price + sign * TP_ATR * a}, "", info
+            "sl": sl, "tp": tp, "strength": 0,
+            "fvg_low": zl, "fvg_high": zh}, "", info
 
 
 def signal(c):
-    """يفحص آخر شمعة بالقائمة c. يرجع (الإشارة أو None، السبب، المعلومات)."""
     return decide(indicators(c))
 
 
@@ -356,6 +404,8 @@ def main():
     if os.environ.get("TEST_RUN") == "true":
         send("✅ البوت شغال والإشعارات توصل")
 
+    global H1_DATA
+    H1_DATA = h1_candles()
     c = candles()
     if os.environ.get("TEST_RUN") == "true":
         send_chart(c)  # صورة تجربة

@@ -1,4 +1,4 @@
-"""Backtest GOLD AI V2 (ICT FVG) — no Telegram messages or live orders."""
+"""Backtest GOLD AI V2 (ICT FVG): يرسل النتيجة لتيليگرام، بدون أوامر حقيقية."""
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -74,7 +74,7 @@ def main():
                 trades.append((end, pnl, sign))
                 opened = None
             continue
-        sig, reason, info = bot.signal(m15[:i+1])
+        sig, reason, info = bot.signal(m15[max(0, i - 999):i + 1])  # نفس نافذة البوت الحي
         if not sig:
             continue
         entry = m15[i+1][4]  # تنفيذ عند افتتاح الشمعة التالية
@@ -115,7 +115,9 @@ def main():
     if opened:
         sign, entry, sl, tp, hour = opened
         lines.append("صفقة مفتوحة بنهاية الاختبار: مستبعدة من الصافي")
-    print("\\n".join(lines))
+    text = "\n".join(lines)
+    print(text)
+    bot.send(text)
 
 
 if __name__ == "__main__":

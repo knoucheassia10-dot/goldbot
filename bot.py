@@ -20,6 +20,9 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_sign
 TRADES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trades.json")
 # صفقة وحدة مفتوحة بنفس الوقت (مثل الباكتست): ما ترسل إشارة جديدة قبل ما تنتهي الحالية
 ONE_AT_A_TIME = True
+# صورة الشارت تنرسل مع تقرير "ما كو صفقة" بس لما نكون قريبين من إشارة
+# (اتجاه واضح وADX فوق 25 بس RSI ما قطع 50)، وبحد أدنى هذي الدقائق بين صورة وصورة
+NEAR_CHART_EVERY = 60
 # السبريد بالدولار، يُخصم من نتيجة كل صفقة. عدله حسب وسيطك
 SPREAD = 0.30
 # ملخص اليوم يطلع بعد هذي الساعة بتوقيت العراق
@@ -163,11 +166,13 @@ def signal(c):
         if prev_rsi >= 50 > now_rsi:
             side, sign = "بيع SELL", -1
         else:
+            info["near"] = True
             return None, f"الاتجاه نازل بس RSI ما قطع 50 لتحت (RSI {now_rsi:.0f})", info
     elif price > trend > big_trend:
         if prev_rsi <= 50 < now_rsi:
             side, sign = "شراء BUY", 1
         else:
+            info["near"] = True
             return None, f"الاتجاه طالع بس RSI ما قطع 50 لفوق (RSI {now_rsi:.0f})", info
     else:
         return None, "الاتجاه مو واضح (السعر والمتوسطات EMA 50 و200 متداخلة)", info
@@ -361,8 +366,15 @@ def main():
             send(f"🕒 شمعة {end:%H:%M} UTC: ما كو صفقة\n"
                  f"السبب: {reason}\n"
                  f"السعر {i['price']:.2f} | RSI {i['rsi']:.0f} | ADX {i['adx']:.0f}"
-                 + (f"\n📌 صفقات مفتوحة: {open_n}" if open_n else ""),
+                 + (f"\n📌 صفقات مفتوحة: {open_n}" if open_n else "")
+                 + ("\n👀 قريب من إشارة" if i.get("near") else ""),
                  silent=True)
+            # صورة الشارت فقط إذا قريبين من إشارة (وبدون تكرار قبل NEAR_CHART_EVERY دقيقة)
+            if i.get("near") and USE_STATE:
+                last_chart = book.get("last_chart")
+                if not last_chart or now - datetime.fromisoformat(last_chart) >= timedelta(minutes=NEAR_CHART_EVERY):
+                    send_chart(c)
+                    book["last_chart"] = now.isoformat()
 
     if USE_STATE:
         send_summaries(book, now)

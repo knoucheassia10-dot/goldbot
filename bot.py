@@ -7,6 +7,14 @@ import requests
 
 # ساعات التداول بتوقيت UTC: None = 24 ساعة، أو مثلاً (7, 17) للندن ونيويورك فقط
 TRADE_HOURS = None
+# --- إعدادات الاستراتيجية (compare.py يختبر تغييرها قبل ما نعتمد أي تعديل) ---
+ADX_MIN = 25            # أقل قوة اتجاه مقبولة
+RSI_LEVEL = 50          # مستوى RSI اللي لازم ينقطع
+SL_ATR = 1.5            # بُعد الوقف بمضاعفات ATR
+TP_ATR = 3.0            # بُعد الهدف بمضاعفات ATR
+VIOLENT_ATR = 3.0       # شمعة مداها أكبر من هذا × ATR تعتبر عنيفة وتتجاهل
+BLOCK_HOURS = ()        # ساعات (UTC) نمنع فيها الإشارات، مثلاً (21, 22, 23)
+BIG_TREND_FILTER = False  # يشترط السعر يكون مع EMA 800 (تقريباً EMA 200 على H1)
 
 # كم شمعة نرجع نفحصها (3 = آخر 45 دقيقة) حتى ما تضيع إشارة إذا GitHub تأخر
 LOOKBACK = 3
@@ -158,47 +166,65 @@ def send_chart(c, levels=()):
     ).raise_for_status()
 
 
-def signal(c):
-    """يفحص آخر شمعة بالقائمة c. يرجع (الإشارة أو None، السبب، المعلومات)."""
-    end, _, _, price, *_ = c[-1]
+def indicators(c):
+    """يحسب مؤشرات آخر شمعة بالقائمة c (الجزء الثقيل، يتحسب مرة وحدة لكل شمعة)."""
+    end, high, low, price, *_ = c[-1]
     closes = [x[3] for x in c]
-    trend = ema(closes, 50)
-    big_trend = ema(closes, 200)  # فلتر 3: الاتجاه الأكبر
-    now_rsi, prev_rsi = rsi(closes), rsi(closes[:-1])
-    strength = adx(c)
+    return {"end": end, "price": price, "range": high - low,
+            "adx": adx(c), "rsi": rsi(closes), "prev_rsi": rsi(closes[:-1]),
+            "ema50": ema(closes, 50), "ema200": ema(closes, 200), "ema_big": ema(closes, 800),
+            "atr": atr(c), "prev_atr": atr(c[:-1])}
+
+
+def decide(ind):
+    """يقرر الإشارة من المؤشرات. يرجع (الإشارة أو None، السبب، المعلومات)."""
+    end, price = ind["end"], ind["price"]
+    strength, now_rsi, prev_rsi = ind["adx"], ind["rsi"], ind["prev_rsi"]
+    trend, big_trend = ind["ema50"], ind["ema200"]
     info = {"end": end, "price": price, "adx": strength, "rsi": now_rsi,
             "ema50": trend, "ema200": big_trend}
 
     # فلتر 1: ساعات التداول (معطّل افتراضياً = 24 ساعة)
     if TRADE_HOURS and not TRADE_HOURS[0] <= end.hour < TRADE_HOURS[1]:
         return None, "خارج ساعات التداول المسموحة", info
+    if end.hour in BLOCK_HOURS:
+        return None, "ساعة محجوبة (سبريد واسع)", info
     # فلتر 2: تجاهل الشموع العنيفة (أخبار غالباً)
-    if c[-1][1] - c[-1][2] > 3 * atr(c[:-1]):
+    if ind["range"] > VIOLENT_ATR * ind["prev_atr"]:
         return None, "شمعة عنيفة (غالباً خبر)، تجاهلناها", info
     # فلتر 4: لا إشارة إذا السوق عرضي
-    if strength < 25:
-        return None, f"السوق عرضي (ADX {strength:.0f} أقل من 25)", info
+    if strength < ADX_MIN:
+        return None, f"السوق عرضي (ADX {strength:.0f} أقل من {ADX_MIN})", info
 
     # بيع: اتجاه نازل وانتهى الارتداد. شراء: العكس
     if price < trend < big_trend:
-        if prev_rsi >= 50 > now_rsi:
+        if BIG_TREND_FILTER and price > ind["ema_big"]:
+            return None, "الاتجاه نازل بس ضد الاتجاه الأكبر (EMA 800)", info
+        if prev_rsi >= RSI_LEVEL > now_rsi:
             side, sign = "بيع SELL", -1
         else:
             info["near"] = True
-            return None, f"الاتجاه نازل بس RSI ما قطع 50 لتحت (RSI {now_rsi:.0f})", info
+            return None, f"الاتجاه نازل بس RSI ما قطع {RSI_LEVEL} لتحت (RSI {now_rsi:.0f})", info
     elif price > trend > big_trend:
-        if prev_rsi <= 50 < now_rsi:
+        if BIG_TREND_FILTER and price < ind["ema_big"]:
+            return None, "الاتجاه طالع بس ضد الاتجاه الأكبر (EMA 800)", info
+        if prev_rsi <= RSI_LEVEL < now_rsi:
             side, sign = "شراء BUY", 1
         else:
             info["near"] = True
-            return None, f"الاتجاه طالع بس RSI ما قطع 50 لفوق (RSI {now_rsi:.0f})", info
+            return None, f"الاتجاه طالع بس RSI ما قطع {RSI_LEVEL} لفوق (RSI {now_rsi:.0f})", info
     else:
         return None, "الاتجاه مو واضح (السعر والمتوسطات EMA 50 و200 متداخلة)", info
 
-    a = atr(c)
+    a = ind["atr"]
     return {"end": end, "side": side, "sign": sign, "price": price,
             "strength": strength,
-            "sl": price - sign * 1.5 * a, "tp": price + sign * 3 * a}, "", info
+            "sl": price - sign * SL_ATR * a, "tp": price + sign * TP_ATR * a}, "", info
+
+
+def signal(c):
+    """يفحص آخر شمعة بالقائمة c. يرجع (الإشارة أو None، السبب، المعلومات)."""
+    return decide(indicators(c))
 
 
 def load_last():

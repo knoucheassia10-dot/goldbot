@@ -1,6 +1,57 @@
-"""اختبار نسخ الاستراتيجية: تقسيم زمني (تدريب 70% / اختبار 30%) + ضغط السبريد."""
+"""Backtest GOLD AI V2 (ICT FVG): يرسل النتيجة لتيليگرام، بدون أوامر حقيقية."""
+import os
+import time
+from datetime import datetime, timedelta, timezone
+
+import requests
 import bot
-from backtest import fetch, MONTHS, WARMUP
+
+MONTHS = int(os.environ.get("BACKTEST_MONTHS", "6"))
+WARMUP = 250
+
+
+def fetch(interval, months, limit=5000):
+    start_needed = datetime.now(timezone.utc) - timedelta(days=months * 31 + 30)
+    rows, end_date = {}, None
+    for _ in range(15):
+        params = {"symbol": "XAU/USD", "interval": interval, "outputsize": limit,
+                  "timezone": "UTC", "apikey": bot.API_KEY}
+        if end_date:
+            params["end_date"] = end_date
+        for attempt in range(4):
+            js = requests.get("https://api.twelvedata.com/time_series",
+                              params=params, timeout=60).json()
+            if "values" in js:
+                break
+            msg = str(js.get("message", js))
+            if "credit" in msg.lower() or js.get("code") == 429:
+                print("حد API؛ انتظار دقيقة...")
+                time.sleep(65)
+                continue
+            raise RuntimeError(msg)
+        else:
+            raise RuntimeError("تعذر تحميل البيانات بعد إعادة المحاولة")
+        vals = js["values"]
+        for v in vals:
+            rows[v["datetime"]] = v
+        oldest = vals[-1]["datetime"]
+        oldest_dt = datetime.fromisoformat(oldest).replace(tzinfo=timezone.utc)
+        print(f"{interval}: {len(rows)} شمعة، الأقدم {oldest}")
+        if len(vals) < limit or oldest_dt <= start_needed:
+            break
+        end_date = oldest
+        time.sleep(8)
+    out, now = [], datetime.now(timezone.utc)
+    delta = timedelta(minutes=15) if interval == "15min" else timedelta(hours=1)
+    for key in sorted(rows):
+        v = rows[key]
+        dt = datetime.fromisoformat(key).replace(tzinfo=timezone.utc)
+        close_time = dt + delta
+        if close_time <= now:
+            out.append((close_time, float(v["high"]), float(v["low"]),
+                        float(v["close"]), float(v["open"])))
+    return out
+
 
 DEFAULTS = {k: getattr(bot, k) for k in (
     "FIRST_RETEST_ONLY", "MIN_FVG_ATR", "MIN_ADX", "SL_BUFFER_ATR",

@@ -150,3 +150,117 @@ text += (f"━━━━\nالتكاليف: سبريد {bot.SPREAD} + إضافي 
          f"بساعات الرول أوفر | انزلاق {bot.SLIPPAGE} | عمولة {bot.COMMISSION_PER_LOT}/لوت\n"
          f"الدخول بافتتاح الشمعة التالية")
 report(text)
+
+
+# ================= مقارنة تعديلات الاستراتيجية (تنرسل كرسالة ثانية) =================
+# أول 60% من المدة = تدريب، آخر 40% = اختبار (ما شفناه وقت اختيار التعديل)
+TRAIN_SHARE = 0.6
+
+
+def compare_variants():
+    # المؤشرات تتحسب مرة وحدة لكل شمعة وتنستخدم لكل التعديلات
+    print("نحسب المؤشرات...", flush=True)
+    WARM = 999
+    ind = {i: bot.indicators(data[i - WARM:i + 1]) for i in range(WARM, len(data) - 1)}
+    split = WARM + int((len(data) - WARM) * TRAIN_SHARE)
+    split_time = data[split][0]
+    print(f"تقسيم التدريب/الاختبار عند {split_time:%Y-%m-%d}", flush=True)
+
+    DEFAULTS = {k: getattr(bot, k) for k in
+                ("ADX_MIN", "RSI_LEVEL", "SL_ATR", "TP_ATR", "VIOLENT_ATR", "BLOCK_HOURS",
+                 "BIG_TREND_FILTER", "TRADE_HOURS")}
+
+
+    def simulate(params, be_r=None):
+        """يرجع قائمة (وقت الإغلاق، الصافي)."""
+        for k, v in {**DEFAULTS, **params}.items():
+            setattr(bot, k, v)
+        trades, op = [], None
+        for i in range(WARM, len(data) - 1):
+            end, high, low, close, *_ = data[i]
+            if op:
+                sign, sl, tp, entry, hour, risk, moved = op
+                hit_sl = low <= sl if sign == 1 else high >= sl
+                hit_tp = high >= tp if sign == 1 else low <= tp
+                if hit_sl or hit_tp:  # إذا الاثنين بنفس الشمعة نحسبها خسارة
+                    exit_price = sl if hit_sl else tp
+                    trades.append((end, bot.trade_net(entry, exit_price, sign, hit_sl, hour)))
+                    op = None
+                elif be_r and not moved:
+                    trigger = entry + sign * be_r * risk
+                    if (high >= trigger) if sign == 1 else (low <= trigger):
+                        op = (sign, entry, tp, entry, hour, risk, True)  # الوقف للدخول من الشمعة الجاية
+                continue
+            sig, _, _ = bot.decide(ind[i])
+            if sig:
+                entry = data[i + 1][4]  # افتتاح الشمعة التالية
+                op = (sig["sign"], sig["sl"], sig["tp"], entry, end.hour, abs(entry - sig["sl"]), False)
+        for k, v in DEFAULTS.items():
+            setattr(bot, k, v)
+        return trades
+
+
+    def summarize(trades):
+        pnls = [p for _, p in trades]
+        cum = peak = dd = 0.0
+        for p in pnls:
+            cum += p
+            peak = max(peak, cum)
+            dd = max(dd, peak - cum)
+        train = sum(p for t, p in trades if t < split_time)
+        test = sum(p for t, p in trades if t >= split_time)
+        n = len(pnls)
+        return {"n": n, "win": (sum(p > 0 for p in pnls) / n * 100) if n else 0,
+                "net": sum(pnls), "train": train, "test": test, "dd": dd}
+
+
+    VARIANTS = [
+        ("الحالية", {}, None),
+        ("ADX 30", {"ADX_MIN": 30}, None),
+        ("ADX 20", {"ADX_MIN": 20}, None),
+        ("وقف 2 / هدف 4 ATR", {"SL_ATR": 2.0, "TP_ATR": 4.0}, None),
+        ("وقف 2.5 / هدف 5 ATR", {"SL_ATR": 2.5, "TP_ATR": 5.0}, None),
+        ("وقف 1.5 / هدف 4.5 ATR", {"TP_ATR": 4.5}, None),
+        ("نقل الوقف للدخول عند 1R", {}, 1.0),
+        ("بدون ساعات 21-23", {"BLOCK_HOURS": (21, 22, 23)}, None),
+        ("لندن ونيويورك فقط 7-17", {"TRADE_HOURS": (7, 17)}, None),
+        ("فلتر الاتجاه الأكبر", {"BIG_TREND_FILTER": True}, None),
+        ("ADX 30 + وقف 2 / هدف 4", {"ADX_MIN": 30, "SL_ATR": 2.0, "TP_ATR": 4.0}, None),
+        ("الأخيرة + بدون 21-23 + نقل للدخول",
+         {"ADX_MIN": 30, "SL_ATR": 2.0, "TP_ATR": 4.0, "BLOCK_HOURS": (21, 22, 23)}, 1.0),
+    ]
+
+    results = []
+    for name, params, be in VARIANTS:
+        r = summarize(simulate(params, be))
+        results.append((name, r))
+        print(f"{name}: {r['n']} صفقة، الصافي {r['net']:+.0f}", flush=True)
+
+    base = results[0][1]
+    first, last = data[WARM][0], data[-1][0]
+    text = (f"🔬 مقارنة تعديلات الاستراتيجية\n"
+            f"من {first:%Y-%m-%d} إلى {last:%Y-%m-%d}\n"
+            f"تدريب: قبل {split_time:%Y-%m-%d} | اختبار: بعده\n"
+            f"الأرقام بالدولار للوت 0.01 بعد التكاليف\n━━━━\n")
+    for name, r in results:
+        mark = ""
+        if name != "الحالية":
+            mark = " ✅" if (r["train"] > base["train"] and r["test"] > base["test"]) else " ⚠️"
+        text += (f"{name}{mark}\n"
+                 f"  {r['n']} صفقة | ربح {r['win']:.0f}% | كلي {r['net']:+.0f}\n"
+                 f"  تدريب {r['train']:+.0f} | اختبار {r['test']:+.0f} | تراجع {r['dd']:.0f}\n")
+
+    best = max(results[1:], key=lambda x: x[1]["train"])
+    text += (f"━━━━\nالأفضل بالتدريب: {best[0]}\n"
+             f"نتيجته على الاختبار: {best[1]['test']:+.0f}$ (الحالية: {base['test']:+.0f}$)\n"
+             f"✅ = أحسن من الحالية بالتدريب والاختبار معاً.\n"
+             f"جربنا {len(VARIANTS) - 1} تعديل، فواحد منهم ممكن يطلع حلو بالصدفة، "
+             f"فلا نعتمد إلا اللي ثابت بالنصفين.")
+    report(text)
+
+
+try:
+    compare_variants()
+except Exception as e:  # الباكتست انرسل، فقط نبلغ عن فشل المقارنة
+    report(f"⚠️ المقارنة فشلت: {e}")
+    raise

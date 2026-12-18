@@ -22,6 +22,12 @@ FIRST_RETEST_ONLY = False  # الفجوة تنحسب فقط إذا ما انلم
 MIN_FVG_ATR = 0.0          # أقل حجم للفجوة × ATR (يتجاهل الفجوات الصغيرة)
 MIN_ADX = 0                # أقل ADX (0 = بدون فلتر)
 SL_BUFFER_ATR = 0.15       # زيادة الوقف خلف الفجوة × ATR
+# --- نظام التقييم من 100 (كل شرط 20 نقطة) ---
+SCORE_MODE = False          # False = كل الشروط مطلوبة (الطريقة القديمة)
+MIN_SCORE = 80              # أقل تقييم لإرسال الإشارة
+SCORE_REQUIRE_TREND = False # True = اتجاه H1 إلزامي حتى لو التقييم عالي
+BOS_LOOKBACK = 10           # كسر آخر قمة/قاع بهالعدد من الشموع
+FVG_STRONG_ATR = 0.3        # الفجوة "قوية" إذا حجمها >= هذا × ATR
 BIG_TREND_FILTER = False  # يشترط السعر يكون مع EMA 800 (تقريباً EMA 200 على H1)
 
 # كم شمعة نرجع نفحصها (3 = آخر 45 دقيقة) حتى ما تضيع إشارة إذا GitHub تأخر
@@ -240,8 +246,12 @@ def indicators(c):
             if low <= zh and high >= zl and usable(zl, zh, j):
                 zone = (zl, zh, "bear", j)
 
+    bos_bull = price > max(highs[-BOS_LOOKBACK-1:-1])
+    bos_bear = price < min(lows[-BOS_LOOKBACK-1:-1])
+    fvg_strong = bool(zone) and (zone[1] - zone[0]) >= FVG_STRONG_ATR * a14
     closes = [x[3] for x in c]
     return {"end": end, "price": price, "open": open_price,
+            "bos_bull": bos_bull, "bos_bear": bos_bear, "fvg_strong": fvg_strong,
             "high": high, "low": low, "atr": atr(c),
             "rsi": rsi(closes), "adx": adx(c),
             "h1_trend": trend, "h1_ema50": e50, "h1_ema200": e200,
@@ -269,14 +279,34 @@ def decide(ind):
     mid = (zl + zh) / 2
     # قريب من إشارة: السعر داخل FVG واتجاه H1 يوافقه (ناقص التأكيد فقط)
     info["near"] = ind["h1_trend"] == direction
-    if direction == "bull":
+    score, parts = 0, {}
+    if SCORE_MODE:
+        bull = direction == "bull"
+        parts = {
+            "اتجاه H1": ind["h1_trend"] == direction,
+            "FVG قوية": ind["fvg_strong"],
+            "سحب سيولة": ind["bull_sweep"] if bull else ind["bear_sweep"],
+            "كسر هيكل": ind["bos_bull"] if bull else ind["bos_bear"],
+            "شمعة تأكيد": (price > ind["open"] and price > mid) if bull
+                          else (price < ind["open"] and price < mid),
+        }
+        score = 20 * sum(parts.values())
+        info["score"] = score
+        if score < MIN_SCORE:
+            return None, f"التقييم {score}/100 أقل من {MIN_SCORE}", info
+        if SCORE_REQUIRE_TREND and not parts["اتجاه H1"]:
+            return None, "اتجاه H1 لا يوافق (إلزامي)", info
+        sign, side = (1, "شراء BUY") if bull else (-1, "بيع SELL")
+        sl = (min(zl, ind["low"]) - SL_BUFFER_ATR * ind["atr"]) if bull else \
+             (max(zh, ind["high"]) + SL_BUFFER_ATR * ind["atr"])
+    elif direction == "bull":
         if ind["h1_trend"] != "bull":
             return None, "FVG شراء لكن اتجاه H1 غير صاعد", info
         if not (price > ind["open"] and price > mid and ind["bull_sweep"]):
             return None, "لم يكتمل تأكيد الشراء أو سحب السيولة", info
         sign, side = 1, "شراء BUY"
         sl = min(zl, ind["low"]) - SL_BUFFER_ATR * ind["atr"]
-    else:
+    else:  # bear (الطريقة القديمة)
         if ind["h1_trend"] != "bear":
             return None, "FVG بيع لكن اتجاه H1 غير هابط", info
         if not (price < ind["open"] and price < mid and ind["bear_sweep"]):
@@ -289,6 +319,7 @@ def decide(ind):
     tp = price + sign * RR_TARGET * distance
     return {"end": end, "side": side, "sign": sign, "price": price,
             "sl": sl, "tp": tp, "strength": ind["adx"],
+            "score": score, "parts": parts,
             "fvg_low": zl, "fvg_high": zh}, "", info
 
 
@@ -462,6 +493,10 @@ def main():
                 f"SL: {sig['sl']:.2f}\n"
                 f"TP: {sig['tp']:.2f}\n"
                 f"ADX: {sig['strength']:.0f}\n"
+                + (f"التقييم: {sig['score']}/100 (" + "، ".join(
+                    ("✅ " if v else "❌ ") + k for k, v in sig["parts"].items())
+                    + ")\n" if SCORE_MODE else "")
+                +
                 f"المسافة: وقف {d_sl:.2f}$ | هدف {d_tp:.2f}$\n"
                 f"{lot_text(d_sl)}\n"
                 f"ℹ️ طبّق المسافات على سعر وسيطك وقت الدخول\n")

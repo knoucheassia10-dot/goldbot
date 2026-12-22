@@ -10,6 +10,17 @@
    "status": "tp",
    "closed": "2026-12-18T13:45:00+00:00",
    "pnl": 19.76
+  },
+  {
+   "side": "SELL",
+   "sign": -1,
+   "entry": 3595.44,
+   "sl": 3605.18,
+   "tp": 3575.96,
+   "opened": "2026-12-22T09:15:00+00:00",
+   "status": "open",
+   "closed": null,
+   "pnl": null
   }
  ],
  "last_daily": "2026-12-21",

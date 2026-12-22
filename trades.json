@@ -18,9 +18,9 @@
    "sl": 3605.18,
    "tp": 3575.96,
    "opened": "2026-12-22T09:15:00+00:00",
-   "status": "open",
-   "closed": null,
-   "pnl": null
+   "status": "tp",
+   "closed": "2026-12-22T13:00:00+00:00",
+   "pnl": 19.08
   }
  ],
  "last_daily": "2026-12-21",
